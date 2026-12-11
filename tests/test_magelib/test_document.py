@@ -11,8 +11,11 @@ from papermage.magelib import (
     EntitiesFieldName,
     Entity,
     Layer,
+    LayerMetadataFieldName,
+    Metadata,
     MetadataFieldName,
     RelationsFieldName,
+    Span,
     SymbolsFieldName,
 )
 
@@ -245,3 +248,34 @@ class TestDocument(unittest.TestCase):
             doc.intersect_by_span(query=doc.chunks[0].boxes[0], name="tokens")
         with self.assertRaises(TypeError):
             doc.find(query=doc.chunks[0], name="tokens")
+
+
+class TestDocumentLayerMetadata(unittest.TestCase):
+    def setUp(self):
+        self.doc = Document(symbols="one two three")
+        self.doc.annotate_layer(name="tokens", entities=[Entity(spans=[Span(0, 3)]), Entity(spans=[Span(4, 7)])])
+        self.doc.annotate_layer(
+            name="highlights",
+            entities=[Entity(spans=[Span(0, 7)]), Entity(spans=[Span(4, 13)])],
+            require_disjoint=False,
+            metadata=Metadata(model="some-model"),
+        )
+
+    def test_layer_metadata_serialized_only_for_layers_that_have_it(self):
+        doc_json = self.doc.to_json()
+        self.assertEqual(
+            doc_json[LayerMetadataFieldName],
+            {"highlights": {"model": "some-model", "require_disjoint": False}},
+        )
+
+    def test_layer_metadata_round_trips(self):
+        doc2 = Document.from_json(self.doc.to_json())
+        self.assertFalse(doc2.highlights.require_disjoint)
+        self.assertEqual(doc2.highlights.metadata.model, "some-model")
+        self.assertTrue(doc2.tokens.require_disjoint)
+        self.assertEqual(len(doc2.tokens.metadata), 0)
+
+    def test_settings_cannot_be_applied_to_an_existing_layer(self):
+        layer = Layer(entities=[Entity(spans=[Span(0, 3)])])
+        with self.assertRaises(ValueError):
+            self.doc.annotate_layer(name="more", entities=layer, require_disjoint=False)

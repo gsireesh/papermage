@@ -124,3 +124,11 @@ class TestEntityBoxIndexer(unittest.TestCase):
 
         self.assertEqual(len(matches), 2)
         self.assertEqual(matches, [entities_to_index[0], entities_to_index[1]])
+
+
+class TestEntitySpanIndexerOverlapAllowed(unittest.TestCase):
+    def test_overlap_allowed_when_not_requiring_disjoint(self):
+        entities = [Entity(spans=[Span(0, 5)]), Entity(spans=[Span(3, 8)])]
+        indexer = EntitySpanIndexer(entities, require_disjoint=False)
+        matches = indexer.find(Entity(spans=[Span(4, 5)]))
+        self.assertEqual(matches, entities)

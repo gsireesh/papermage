@@ -17,6 +17,7 @@ from .metadata import Metadata
 from .names import (
     EntitiesFieldName,
     ImagesFieldName,
+    LayerMetadataFieldName,
     MetadataFieldName,
     RelationsFieldName,
     SymbolsFieldName,
@@ -70,18 +71,34 @@ class Document:
         """Gets a layer by name. For example, `doc.get_layer("sentences")` returns sentences."""
         return getattr(self, name)
 
-    def annotate(self, *predictions: Union[Prediction, Tuple[Prediction, ...]]) -> None:
+    def annotate(
+        self,
+        *predictions: Union[Prediction, Tuple[Prediction, ...]],
+        require_disjoint: Optional[bool] = None,
+    ) -> None:
         """Annotates the document with predictions."""
         all_preds = chain.from_iterable([p] if isinstance(p, Prediction) else p for p in predictions)
         for prediction in all_preds:
-            self.annotate_layer(name=prediction.name, entities=prediction.entities)
+            self.annotate_layer(
+                name=prediction.name, entities=prediction.entities, require_disjoint=require_disjoint
+            )
 
-    def annotate_layer(self, name: str, entities: Union[List[Entity], Layer]) -> None:
+    def annotate_layer(
+        self,
+        name: str,
+        entities: Union[List[Entity], Layer],
+        require_disjoint: Optional[bool] = None,
+        metadata: Optional[Metadata] = None,
+    ) -> None:
+        """Adds a layer. `require_disjoint` and `metadata` apply only when `entities` is a list;
+        a `Layer` passed in keeps its own settings."""
         self.validate_layer_name_availability(name=name)
 
         if isinstance(entities, list):
-            layer = Layer(entities=entities)
+            layer = Layer(entities=entities, metadata=metadata, require_disjoint=require_disjoint)
         else:
+            if require_disjoint is not None or metadata is not None:
+                raise ValueError("`require_disjoint` and `metadata` can't be applied to an existing Layer")
             layer = entities
 
         layer.doc = self
@@ -135,7 +152,8 @@ class Document:
                 symbols: "...",
                 entities: {...},
                 relations: {...},
-                metadata: {...}
+                metadata: {...},
+                layer_metadata: {...}   # only layers with non-empty metadata; omitted if there are none
             }
         """
         # 1) instantiate basic Document dict
@@ -150,6 +168,9 @@ class Document:
         layers = self._layers if layers is None else layers
         for layer in layers:
             doc_dict[EntitiesFieldName][layer] = [entity.to_json() for entity in getattr(self, layer)]
+            layer_metadata = getattr(self, layer).metadata
+            if len(layer_metadata) > 0:
+                doc_dict.setdefault(LayerMetadataFieldName, {})[layer] = layer_metadata.to_json()
 
         # 3) serialize images if `with_images == True`
         if with_images:
@@ -164,9 +185,15 @@ class Document:
         doc = cls(symbols=symbols, metadata=Metadata(**doc_json.get(MetadataFieldName, {})))
 
         # 2) instantiate entities
+        all_layer_metadata = doc_json.get(LayerMetadataFieldName, {})
         for field_name, entity_jsons in doc_json[EntitiesFieldName].items():
             entities = [Entity.from_json(entity_json=entity_json) for entity_json in entity_jsons]
-            doc.annotate_layer(name=field_name, entities=entities)
+            layer_metadata = all_layer_metadata.get(field_name)
+            doc.annotate_layer(
+                name=field_name,
+                entities=entities,
+                metadata=Metadata.from_json(layer_metadata) if layer_metadata else None,
+            )
 
         return doc
 
