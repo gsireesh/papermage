@@ -84,7 +84,7 @@ class GrobidReadingOrderParser(Parser):
             plus ``sentence_reading_order``.
 
     Run a Grobid server, e.g.:
-    > docker run --rm -p 8070:8070 grobid/grobid:0.8.2-crf
+    > docker run --rm -p 8070:8070 grobid/grobid:0.9.1-crf
     """
 
     def __init__(
