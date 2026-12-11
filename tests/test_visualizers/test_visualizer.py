@@ -30,3 +30,16 @@ class TestVisualizer(unittest.TestCase):
         page = self.doc.pages[0]
         page_image = page.images[0]
         entities_on_page = page.tokens
+
+    def test_page_number_skips_boxes_on_other_pages(self):
+        from papermage.visualizers.visualizer import plot_entities_on_page
+
+        page_image = self.doc.pages[0].images[0]
+        other_page_entity = Entity(boxes=[Box(0.1, 0.1, 0.5, 0.5, page=1)])
+
+        filtered = plot_entities_on_page(page_image, [other_page_entity], page_number=0)
+        unfiltered = plot_entities_on_page(page_image, [other_page_entity])
+
+        original = np.array(page_image.pilimage.convert("RGB"))
+        self.assertTrue(np.array_equal(np.array(filtered.pilimage.convert("RGB")), original))
+        self.assertFalse(np.array_equal(np.array(unfiltered.pilimage.convert("RGB")), original))

@@ -1,20 +1,20 @@
 [project]
 name = 'papermage'
-version = '0.20.0'
+version = '0.21.0'
 description = 'Papermage. Casting magic over scientific PDFs.'
 license = {text = 'Apache-2.0'}
 readme = 'README.md'
-requires-python = '>=3.8'
+requires-python = '>=3.12'
 dependencies = [
         'tqdm',
         'pdf2image',
-        'pdfplumber==0.7.4',
+        'pdfplumber>=0.11.11,<0.12',  # text output is locked by test_parser_stability
         'requests',
-        'numpy>=1.23.2',
-        'scipy>=1.9.0',
-        'ncls==0.0.68',
+        'numpy>=1.26',
+        'scipy>=1.11',
+        'ncls>=0.0.70',
         'necessary>=0.3.2',
-        'grobid-client-python==0.0.5',
+        'grobid-client-python>=0.2',
         'charset-normalizer',
 ]
 classifiers = [
@@ -101,7 +101,6 @@ requires = [
     'setuptools >= 61.0.0',
     'pip >= 21.0.0',
     'wheel',
-    'Cython==0.29.36'
 ]
 
 [project.optional-dependencies]
@@ -192,7 +191,7 @@ recursive = true
 aggressive = 3
 
 [tool.mypy]
-python_version = 3.8
+python_version = 3.12
 ignore_missing_imports = true
 no_site_packages = true
 allow_redefinition = false

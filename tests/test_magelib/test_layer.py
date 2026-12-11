@@ -6,7 +6,7 @@
 
 import unittest
 
-from papermage.magelib import Box, Entity, Layer, Span
+from papermage.magelib import Box, Entity, Layer, Metadata, Span
 
 
 class TestLayer(unittest.TestCase):
@@ -38,3 +38,26 @@ class TestLayer(unittest.TestCase):
         layer2 = Layer.from_json(self.layer.to_json())
         self.assertDictEqual(layer2[0].to_json(), self.layer[0].to_json())
         self.assertDictEqual(layer2[1].to_json(), self.layer[1].to_json())
+
+
+class TestLayerRequireDisjoint(unittest.TestCase):
+    def setUp(self):
+        self.overlapping = [Entity(spans=[Span(0, 5)]), Entity(spans=[Span(3, 8)])]
+
+    def test_overlap_rejected_by_default(self):
+        with self.assertRaises(ValueError):
+            Layer(entities=self.overlapping)
+
+    def test_default_is_not_recorded_in_metadata(self):
+        layer = Layer(entities=[Entity(spans=[Span(0, 5)])])
+        self.assertTrue(layer.require_disjoint)
+        self.assertEqual(len(layer.metadata), 0)
+
+    def test_overlap_allowed_and_recorded_in_metadata(self):
+        layer = Layer(entities=self.overlapping, require_disjoint=False)
+        self.assertFalse(layer.require_disjoint)
+        self.assertEqual(layer.metadata.to_json(), {"require_disjoint": False})
+
+    def test_setting_read_from_metadata(self):
+        layer = Layer(entities=self.overlapping, metadata=Metadata(require_disjoint=False))
+        self.assertFalse(layer.require_disjoint)

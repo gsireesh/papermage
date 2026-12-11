@@ -3,13 +3,11 @@
 @geli-gel, @amanpreet692, @soldni
 
 """
-import json
 import os
 import re
 import warnings
 import xml.etree.ElementTree as et
 from collections import defaultdict
-from tempfile import NamedTemporaryFile
 from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
@@ -98,21 +96,17 @@ class GrobidFullParser(Parser):
     def __init__(self, check_server: bool = True, **grobid_config: Any):
         self.grobid_config = {
             "grobid_server": "http://localhost:8070",
-            "batch_size": 1000,
+            "queue_size": 1000,
             "sleep_time": 5,
             "timeout": 60,
             "coordinates": sorted(set((*GROBID_VILA_MAP.keys(), "s", "ref", "body", "item", "persName"))),
             **grobid_config,
         }
         assert "coordinates" in self.grobid_config, "Grobid config must contain 'coordinates' key"
+        if "batch_size" in self.grobid_config:  # renamed in grobid-client-python 0.1
+            self.grobid_config["queue_size"] = self.grobid_config.pop("batch_size")
 
-        with NamedTemporaryFile(mode="w", delete=False) as f:
-            json.dump(self.grobid_config, f)
-            config_path = f.name
-
-        self.client = GrobidClient(config_path=config_path, check_server=check_server)
-
-        os.remove(config_path)
+        self.client = GrobidClient(**self.grobid_config, check_server=check_server)
 
     def parse(  # type: ignore
         self, input_pdf_path: str, doc: Document, xml_out_dir: Optional[str] = None
@@ -124,7 +118,7 @@ class GrobidFullParser(Parser):
         (_, _, xml) = self.client.process_pdf(
             service="processFulltextDocument",
             pdf_file=input_pdf_path,
-            generateIDs=False,
+            generate_ids=False,
             consolidate_header=False,
             consolidate_citations=False,
             include_raw_citations=False,

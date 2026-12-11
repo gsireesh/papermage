@@ -18,6 +18,8 @@ from .span import Span
 if TYPE_CHECKING:
     from .document import Document
 
+REQUIRE_DISJOINT_KEY = "require_disjoint"
+
 
 class Layer:
     """A fancy list of Entities. Manages <list> things like indexing and slicing,
@@ -25,13 +27,28 @@ class Layer:
 
     __slots__ = ["entities", "metadata", "span_indexer", "box_indexer", "_name", "_doc"]
 
-    def __init__(self, entities: List[Entity], metadata: Optional[Metadata] = None):
+    def __init__(
+        self,
+        entities: List[Entity],
+        metadata: Optional[Metadata] = None,
+        require_disjoint: Optional[bool] = None,
+    ):
+        """`require_disjoint=False` allows entities whose spans overlap, e.g. annotations of several
+        classes on the same text. The setting is kept in the layer's metadata (`require_disjoint`) so it
+        survives serialization; when not given, it is read from `metadata` and defaults to True."""
         self.entities = entities
         for i, entity in enumerate(entities):
             entity.layer = self
             entity.id = i
         self.metadata = metadata if metadata else Metadata()
-        self.span_indexer = EntitySpanIndexer(entities=entities)
+        if require_disjoint is None:
+            require_disjoint = self.metadata.get(REQUIRE_DISJOINT_KEY, True)
+        if require_disjoint:
+            # disjoint is the default, so only the exception is recorded
+            self.metadata.pop(REQUIRE_DISJOINT_KEY, None)
+        else:
+            self.metadata[REQUIRE_DISJOINT_KEY] = False
+        self.span_indexer = EntitySpanIndexer(entities=entities, require_disjoint=require_disjoint)
         self.box_indexer = EntityBoxIndexer(entities=entities)
         self._name = None
         self._doc = None
@@ -55,6 +72,10 @@ class Layer:
     def __eq__(self, other: "Layer") -> bool:
         """Layers are equal if all elements are equal"""
         return self.entities == other.entities
+
+    @property
+    def require_disjoint(self) -> bool:
+        return self.metadata.get(REQUIRE_DISJOINT_KEY, True)
 
     def to_json(self):
         return [entity.to_json() for entity in self.entities]

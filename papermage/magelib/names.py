@@ -10,6 +10,7 @@ ImagesFieldName = "images"
 MetadataFieldName = "metadata"
 EntitiesFieldName = "entities"
 RelationsFieldName = "relations"
+LayerMetadataFieldName = "layer_metadata"
 
 PagesFieldName = "pages"
 TokensFieldName = "tokens"
