@@ -7,15 +7,16 @@ Ported from ht-max's ``papermage_components/reading_order_parser.py``, with thes
   headings no longer overwrite one another.
 * Section headings are their own layer (``sections``) instead of the first paragraph of the
   section.
-* Paragraphs are built from Grobid's sentence boxes mapped straight onto tokens, instead of
-  per-column enclosing boxes intersected with tokens. This also yields a ``sentences`` layer.
+* Paragraphs are built from Grobid's sentence boxes mapped straight onto tokens (see
+  ``papermage.utils.box_mapping``), instead of per-column enclosing boxes intersected with
+  tokens. This also yields a ``sentences`` layer.
 
 @gsireesh
 """
 
 import os
 import xml.etree.ElementTree as ET
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 from grobid_client.grobid_client import GrobidClient
 
@@ -25,11 +26,10 @@ from papermage.magelib import (
     Entity,
     Metadata,
     PagesFieldName,
-    Span,
     TokensFieldName,
 )
 from papermage.parsers.parser import Parser
-from papermage.utils.merge import cluster_and_merge_neighbor_spans
+from papermage.utils.box_mapping import BoxTokenMapper, merge_spans
 
 NS = {"tei": "http://www.tei-c.org/ns/1.0"}
 
@@ -65,42 +65,6 @@ def parse_coords(coords: str, page_sizes: PageSizes) -> List[Box]:
             )
         )
     return boxes
-
-
-def _box_contains_point(box: Box, x: float, y: float) -> bool:
-    return box.l <= x <= box.l + box.w and box.t <= y <= box.t + box.h
-
-
-class _TokenMapper:
-    """Maps Grobid boxes onto the document's tokens.
-
-    A token belongs to a set of boxes if its center falls inside one of them. Plain box overlap
-    picks up tokens from neighbouring lines, since Grobid's line boxes and pdfplumber's token
-    boxes don't agree exactly. Each token is assigned at most once, in the order elements are
-    mapped, so the resulting layers are disjoint.
-    """
-
-    def __init__(self, doc: Document):
-        self.doc = doc
-        self.claimed: Set[Tuple[int, int]] = set()
-
-    def spans_for(self, boxes: List[Box]) -> List[Span]:
-        token_spans = []
-        for box in boxes:
-            for token in self.doc.intersect_by_box(query=Entity(boxes=[box]), name=TokensFieldName):
-                if not any(_box_contains_point(box, *tb.center) for tb in token.boxes if tb.page == box.page):
-                    continue
-                for span in token.spans:
-                    key = (span.start, span.end)
-                    if key not in self.claimed:
-                        self.claimed.add(key)
-                        token_spans.append(Span(start=span.start, end=span.end))
-        return merge_spans(token_spans)
-
-
-def merge_spans(spans: Iterable[Span]) -> List[Span]:
-    """Merge spans separated by at most one character (the space or newline between tokens)."""
-    return list(cluster_and_merge_neighbor_spans(sorted(spans, key=lambda s: s.start)).merged)
 
 
 def _element_text(element: ET.Element) -> str:
@@ -172,7 +136,8 @@ class GrobidReadingOrderParser(Parser):
 
         root = ET.fromstring(xml)
         page_sizes = get_page_sizes(root)
-        mapper = _TokenMapper(doc)
+        # headings and sentences share one mapper, so no token lands in both layers
+        mapper = BoxTokenMapper(doc)
 
         headings: List[Entity] = []
         paragraphs: List[Entity] = []
@@ -187,7 +152,7 @@ class GrobidReadingOrderParser(Parser):
 
             if head is not None and head.attrib.get("coords"):
                 boxes = parse_coords(head.attrib["coords"], page_sizes)
-                spans = mapper.spans_for(boxes)
+                spans = mapper.spans(boxes)
                 if spans:
                     headings.append(
                         Entity(
@@ -213,7 +178,7 @@ class GrobidReadingOrderParser(Parser):
                     if not s.attrib.get("coords"):
                         continue
                     boxes = parse_coords(s.attrib["coords"], page_sizes)
-                    spans = mapper.spans_for(boxes)
+                    spans = mapper.spans(boxes)
                     if not spans:
                         continue
                     paragraph_sentences.append(
