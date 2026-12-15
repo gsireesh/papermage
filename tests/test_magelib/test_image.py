@@ -65,3 +65,23 @@ class TestImage(unittest.TestCase):
         imagefile = os.path.join(os.path.dirname(__file__), "../fixtures/white_page.png")
         image2 = Image.open(imagefile)
         self.assertEqual(image, image2)
+
+    def test_to_from_json(self):
+        image = Image.create_rgb_random(width=8, height=6)
+        self.assertEqual(Image.from_json(image.to_json()), image)
+
+
+class TestEntityImages(unittest.TestCase):
+    def test_entity_images_round_trip(self):
+        from papermage.magelib import Box, Document, Entity
+
+        image = Image.create_rgb_random(width=8, height=6)
+        doc = Document(symbols="page")
+        doc.annotate_layer("pages", [Entity(boxes=[Box(0, 0, 1, 1, 0)], images=[image])])
+        restored = Document.from_json(doc.to_json())
+        self.assertEqual(restored.pages[0].images, [image])
+
+    def test_entity_without_images_has_no_images_key(self):
+        from papermage.magelib import Entity, Span
+
+        self.assertNotIn("images", Entity(spans=[Span(0, 1)]).to_json())
