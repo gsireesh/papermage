@@ -44,4 +44,4 @@ jobs:
             --cov=papermage/utils --cov=papermage/visualizers \
             --cov-fail-under=42 \
             --log-disable=pdfminer.psparser --log-disable=pdfminer.pdfinterp --log-disable=pdfminer.cmapdb --log-disable=pdfminer.pdfdocument --log-disable=pdfminer.pdffont --log-disable=pdfminer.pdfparser --log-disable=pdfminer.converter --log-disable=pdfminer.converter --log-disable=pdfminer.pdfpage \
-            tests/test_magelib tests/test_parsers tests/test_rasterizers tests/test_utils tests/test_visualizers
+            tests/test_imports tests/test_magelib tests/test_parsers tests/test_rasterizers tests/test_utils tests/test_visualizers
