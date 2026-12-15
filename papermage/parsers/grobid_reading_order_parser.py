@@ -1,5 +1,5 @@
 """
-Reading-order layers from Grobid's full-text TEI.
+Reading-order and layout layers from Grobid's full-text TEI.
 
 Ported from ht-max's ``papermage_components/reading_order_parser.py``, with these changes:
 
@@ -10,6 +10,10 @@ Ported from ht-max's ``papermage_components/reading_order_parser.py``, with thes
 * Paragraphs are built from Grobid's sentence boxes mapped straight onto tokens (see
   ``papermage.utils.box_mapping``), instead of per-column enclosing boxes intersected with
   tokens. This also yields a ``sentences`` layer.
+* Reading order covers the abstract and back matter (acknowledgements, appendices, ...), not
+  just the body.
+* Layout layers (tables, figures, captions, footnotes, equations, title, authors, ...) come from
+  Grobid too, so no layout model has to run locally.
 
 @gsireesh
 """
@@ -21,21 +25,36 @@ from typing import Any, Dict, List, Optional, Tuple
 from grobid_client.grobid_client import GrobidClient
 
 from papermage.magelib import (
+    AbstractsFieldName,
+    AuthorsFieldName,
+    BibliographiesFieldName,
     Box,
+    CaptionsFieldName,
     Document,
     Entity,
+    EquationsFieldName,
+    FiguresFieldName,
+    FootnotesFieldName,
     Metadata,
     PagesFieldName,
+    TablesFieldName,
+    TitlesFieldName,
     TokensFieldName,
 )
 from papermage.parsers.parser import Parser
-from papermage.utils.box_mapping import BoxTokenMapper, merge_spans
+from papermage.utils.box_mapping import BoxTokenMapper, block_boxes, box_contains_center, merge_spans
 
 NS = {"tei": "http://www.tei-c.org/ns/1.0"}
+XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
 
 ParagraphsFieldName = "reading_order_sections"
 SectionsFieldName = "sections"
 SentencesFieldName = "sentences"
+AffiliationsFieldName = "affiliations"
+
+# TEI elements Grobid should return coordinates for. `figure` also brings the coordinates of its
+# `table` / `graphic` children.
+GROBID_COORDINATES = ["head", "s", "figure", "note", "formula", "biblStruct", "title", "persName", "affiliation"]
 
 PageSizes = Dict[int, Tuple[float, float]]
 
@@ -67,21 +86,278 @@ def parse_coords(coords: str, page_sizes: PageSizes) -> List[Box]:
     return boxes
 
 
-def _element_text(element: ET.Element) -> str:
-    return " ".join("".join(element.itertext()).split())
+def _element_text(element: Optional[ET.Element]) -> Optional[str]:
+    if element is None:
+        return None
+    return " ".join("".join(element.itertext()).split()) or None
+
+
+class _TeiAnnotator:
+    """Builds every layer from one TEI document.
+
+    Text-flow layers (headings, sentences, captions, notes, equations, header fields,
+    bibliography entries) share one exclusive token mapper, so no token lands in two of them.
+    Reading order claims first. Table and figure regions use a second mapper: they overlap no
+    text-flow layer in practice, and they shouldn't lose tokens to one if Grobid misplaces it.
+    """
+
+    def __init__(self, root: ET.Element, doc: Document):
+        self.root = root
+        self.doc = doc
+        self.page_sizes = get_page_sizes(root)
+        self.text = BoxTokenMapper(doc)
+        self.regions = BoxTokenMapper(doc)
+
+    def boxes(self, element: Optional[ET.Element]) -> List[Box]:
+        if element is None or not element.attrib.get("coords"):
+            return []
+        return parse_coords(element.attrib["coords"], self.page_sizes)
+
+    def text_entity(self, element: Optional[ET.Element], **metadata: Any) -> Optional[Entity]:
+        """An entity for ``element``'s boxes and the tokens in them, or None if there are none."""
+        boxes = self.boxes(element)
+        spans = self.text.spans(boxes) if boxes else []
+        if not spans:
+            return None
+        return Entity(spans=spans, boxes=boxes, metadata=Metadata(**metadata))
+
+    # --- reading order -------------------------------------------------------------------
+
+    def reading_order(self) -> Tuple[List[Entity], List[Entity], List[Entity], List[Entity]]:
+        """Paragraphs, headings and sentences of the abstract, body and back matter, plus the
+        ``abstracts`` entities."""
+        sections: List[Tuple[str, Optional[str], ET.Element]] = []  # (region, default name, div)
+        for div in self.root.findall("./tei:teiHeader/tei:profileDesc/tei:abstract/tei:div", NS):
+            sections.append(("abstract", "Abstract", div))
+        for div in self.root.findall("./tei:text/tei:body/tei:div", NS):
+            sections.append(("body", None, div))
+        for outer in self.root.findall("./tei:text/tei:back/tei:div", NS):
+            region = outer.attrib.get("type") or "back"
+            if region == "references":
+                continue
+            inner = outer.findall("tei:div", NS)
+            for div in inner or [outer]:
+                sections.append((region, None, div))
+
+        headings: List[Entity] = []
+        paragraphs: List[Entity] = []
+        sentences: List[Entity] = []
+        abstracts: List[Entity] = []
+        for section_order, (region, default_name, div) in enumerate(sections):
+            head = div.find("tei:head", NS)
+            section_name = _element_text(head) or default_name
+            heading = self.text_entity(
+                head,
+                section_name=section_name,
+                section_number=head.attrib.get("n") if head is not None else None,
+                section_reading_order=section_order,
+                region=region,
+            )
+            if heading is not None:
+                headings.append(heading)
+
+            section_paragraphs = []
+            for p in div.findall("tei:p", NS):
+                paragraph_metadata = dict(
+                    section_name=section_name,
+                    section_reading_order=section_order,
+                    paragraph_reading_order=len(section_paragraphs),
+                    region=region,
+                )
+                paragraph_sentences = []
+                for s in p.findall("tei:s", NS):
+                    sentence = self.text_entity(
+                        s, **paragraph_metadata, sentence_reading_order=len(paragraph_sentences)
+                    )
+                    if sentence is not None:
+                        paragraph_sentences.append(sentence)
+                if not paragraph_sentences:
+                    continue
+                section_paragraphs.append(
+                    Entity(
+                        spans=merge_spans(span for s in paragraph_sentences for span in s.spans),
+                        # one box per column/page block, not Grobid's per-line sentence boxes
+                        boxes=block_boxes(box for s in paragraph_sentences for box in s.boxes),
+                        metadata=Metadata(**paragraph_metadata),
+                    )
+                )
+                sentences.extend(paragraph_sentences)
+
+            paragraphs.extend(section_paragraphs)
+            if region == "abstract" and section_paragraphs:
+                abstracts.append(
+                    Entity(
+                        spans=merge_spans(span for p in section_paragraphs for span in p.spans),
+                        boxes=block_boxes(box for p in section_paragraphs for box in p.boxes),
+                        metadata=Metadata(section_reading_order=section_order),
+                    )
+                )
+        return paragraphs, headings, sentences, abstracts
+
+    # --- figures and tables --------------------------------------------------------------
+
+    def figures_and_tables(self) -> Tuple[List[Entity], List[Entity], List[Entity], List[Entity]]:
+        """Tables, figures, captions and table notes, linked by ``figure_reading_order``.
+
+        A table's region is its ``<table>`` box, a figure's its ``<graphic>`` box; a figure
+        without one (Grobid sometimes only finds the caption) gets no ``figures`` entity. The
+        caption is the tokens in the ``<figure>`` boxes outside the region and the notes.
+        """
+        tables: List[Entity] = []
+        figures: List[Entity] = []
+        captions: List[Entity] = []
+        notes: List[Entity] = []
+        for figure_order, figure in enumerate(self.root.findall("./tei:text//tei:figure", NS)):
+            is_table = figure.attrib.get("type") == "table"
+            metadata = dict(
+                figure_reading_order=figure_order,
+                figure_type="table" if is_table else "figure",
+                label=_element_text(figure.find("tei:label", NS)),
+            )
+            region_boxes = self.boxes(figure.find("tei:table" if is_table else "tei:graphic", NS))
+            if region_boxes:
+                region = Entity(
+                    spans=self.regions.spans(region_boxes) or None,
+                    boxes=region_boxes,
+                    metadata=Metadata(**metadata, caption=_element_text(figure.find("tei:figDesc", NS))),
+                )
+                (tables if is_table else figures).append(region)
+
+            note_boxes = []
+            for note in figure.findall("tei:note", NS):
+                note_boxes.extend(self.boxes(note))
+                entity = self.text_entity(note, **metadata, note_type="table_note" if is_table else "figure_note")
+                if entity is not None:
+                    notes.append(entity)
+
+            excluded = region_boxes + note_boxes
+            caption_tokens = (
+                [
+                    token
+                    for token in self.text.tokens(self.boxes(figure))
+                    if not any(
+                        box_contains_center(region, token_box) for region in excluded for token_box in token.boxes
+                    )
+                ]
+                if excluded
+                else self.text.tokens(self.boxes(figure))
+            )
+            if caption_tokens:
+                captions.append(
+                    Entity(
+                        spans=merge_spans(span for t in caption_tokens for span in t.spans),
+                        boxes=block_boxes(box for t in caption_tokens for box in t.boxes),
+                        metadata=Metadata(**metadata),
+                    )
+                )
+        return tables, figures, captions, notes
+
+    # --- everything else -----------------------------------------------------------------
+
+    def footnotes(self) -> List[Entity]:
+        entities = []
+        for note in self.root.findall("./tei:text//tei:note", NS):
+            if note.attrib.get("place") != "foot":
+                continue
+            entity = self.text_entity(note, note_type="footnote", n=note.attrib.get("n"))
+            if entity is not None:
+                entities.append(entity)
+        return entities
+
+    def equations(self) -> List[Entity]:
+        entities = []
+        for formula in self.root.findall("./tei:text//tei:formula", NS):
+            entity = self.text_entity(formula, label=_element_text(formula.find("tei:label", NS)))
+            if entity is not None:
+                entities.append(entity)
+        return entities
+
+    def header(self) -> Tuple[List[Entity], List[Entity], List[Entity]]:
+        file_desc = self.root.find("./tei:teiHeader/tei:fileDesc", NS)
+        if file_desc is None:
+            return [], [], []
+        titles = [e for e in [self.text_entity(file_desc.find("tei:titleStmt/tei:title", NS))] if e is not None]
+        authors, affiliations = [], []
+        seen_affiliations = set()
+        for author in file_desc.findall("tei:sourceDesc/tei:biblStruct/tei:analytic/tei:author", NS):
+            entity = self.text_entity(
+                author.find("tei:persName", NS), name=_element_text(author.find("tei:persName", NS))
+            )
+            if entity is not None:
+                authors.append(entity)
+            for affiliation in author.findall("tei:affiliation", NS):
+                key = affiliation.attrib.get("key") or affiliation.attrib.get("coords")
+                if key in seen_affiliations:
+                    continue  # Grobid repeats an affiliation under each of its authors
+                seen_affiliations.add(key)
+                entity = self.text_entity(affiliation, key=affiliation.attrib.get("key"))
+                if entity is not None:
+                    affiliations.append(entity)
+        return titles, authors, affiliations
+
+    def bibliography(self) -> List[Entity]:
+        entities = []
+        for bibl in self.root.findall("./tei:text/tei:back//tei:listBibl/tei:biblStruct", NS):
+            title = bibl.find("tei:analytic/tei:title", NS)
+            if title is None:
+                title = bibl.find("tei:monogr/tei:title", NS)
+            entity = self.text_entity(bibl, bib_id=bibl.attrib.get(XML_ID), title=_element_text(title))
+            if entity is not None:
+                entities.append(entity)
+        return entities
+
+    def annotate(self) -> Document:
+        # order matters: earlier layers claim contested tokens
+        paragraphs, headings, sentences, abstracts = self.reading_order()
+        tables, figures, captions, figure_notes = self.figures_and_tables()
+        footnotes = self.footnotes() + figure_notes
+        equations = self.equations()
+        titles, authors, affiliations = self.header()
+        bibliography = self.bibliography()
+
+        layers = {
+            ParagraphsFieldName: paragraphs,
+            SectionsFieldName: headings,
+            SentencesFieldName: sentences,
+            AbstractsFieldName: abstracts,
+            TitlesFieldName: titles,
+            AuthorsFieldName: authors,
+            AffiliationsFieldName: affiliations,
+            TablesFieldName: tables,
+            FiguresFieldName: figures,
+            CaptionsFieldName: captions,
+            FootnotesFieldName: footnotes,
+            EquationsFieldName: equations,
+            BibliographiesFieldName: bibliography,
+        }
+        for name, entities in layers.items():
+            self.doc.annotate_layer(name=name, entities=entities)
+        return self.doc
 
 
 class GrobidReadingOrderParser(Parser):
-    """Adds reading-order layers to a document that already has pdfplumber tokens.
+    """Adds reading-order and layout layers to a document that already has pdfplumber tokens.
+
+    Reading order runs abstract, body, then back matter (acknowledgements, appendices, ...;
+    not the references).
 
     Layers:
-        ``reading_order_sections``: body paragraphs in reading order. Metadata ``section_name``
-            (``None`` for untitled sections), ``section_reading_order`` and
-            ``paragraph_reading_order``.
+        ``reading_order_sections``: paragraphs in reading order. Metadata ``section_name``
+            (``None`` for untitled sections; "Abstract" for the abstract),
+            ``section_reading_order``, ``paragraph_reading_order`` and ``region`` ("abstract",
+            "body", or the back-matter div's type, e.g. "acknowledgement", "annex").
         ``sections``: section headings. Metadata ``section_name``, ``section_number`` (Grobid's
-            ``n`` attribute, if any) and ``section_reading_order``.
+            ``n`` attribute, if any), ``section_reading_order`` and ``region``.
         ``sentences``: Grobid's sentences within those paragraphs, with the paragraph's metadata
             plus ``sentence_reading_order``.
+        ``abstracts``: one entity per abstract section.
+        ``titles``, ``authors``, ``affiliations``: from the header.
+        ``tables``, ``figures``: the table body / graphic region. Metadata
+            ``figure_reading_order``, ``figure_type``, ``label`` and ``caption``.
+        ``captions``: caption text, with the same ``figure_reading_order`` as its table/figure.
+        ``footnotes``: page footnotes (``note_type`` "footnote") and table/figure notes
+            (``note_type`` "table_note" / "figure_note", with ``figure_reading_order``).
+        ``equations``: display formulas. ``bibliographies``: reference-list entries.
 
     Run a Grobid server, e.g.:
     > docker run --rm -p 8070:8070 grobid/grobid:0.9.1-crf
@@ -96,7 +372,7 @@ class GrobidReadingOrderParser(Parser):
     ):
         self.client = GrobidClient(
             grobid_server=grobid_server_url,
-            coordinates=["head", "s"],
+            coordinates=GROBID_COORDINATES,
             timeout=timeout,
             check_server=check_server,
             **grobid_client_kwargs,
@@ -134,76 +410,4 @@ class GrobidReadingOrderParser(Parser):
             if field not in doc.layers:
                 raise ValueError(f"Document is missing the {field!r} layer; parse it with PDFPlumberParser first")
 
-        root = ET.fromstring(xml)
-        page_sizes = get_page_sizes(root)
-        # headings and sentences share one mapper, so no token lands in both layers
-        mapper = BoxTokenMapper(doc)
-
-        headings: List[Entity] = []
-        paragraphs: List[Entity] = []
-        sentences: List[Entity] = []
-
-        divs = root.findall("./tei:text/tei:body/tei:div", NS)
-        for section_order, div in enumerate(divs):
-            head = div.find("tei:head", NS)
-            section_name = _element_text(head) if head is not None else None
-            if section_name == "":
-                section_name = None
-
-            if head is not None and head.attrib.get("coords"):
-                boxes = parse_coords(head.attrib["coords"], page_sizes)
-                spans = mapper.spans(boxes)
-                if spans:
-                    headings.append(
-                        Entity(
-                            spans=spans,
-                            boxes=boxes,
-                            metadata=Metadata(
-                                section_name=section_name,
-                                section_number=head.attrib.get("n"),
-                                section_reading_order=section_order,
-                            ),
-                        )
-                    )
-
-            paragraph_order = 0
-            for p in div.findall("tei:p", NS):
-                paragraph_metadata = dict(
-                    section_name=section_name,
-                    section_reading_order=section_order,
-                    paragraph_reading_order=paragraph_order,
-                )
-                paragraph_sentences = []
-                for s in p.findall("tei:s", NS):
-                    if not s.attrib.get("coords"):
-                        continue
-                    boxes = parse_coords(s.attrib["coords"], page_sizes)
-                    spans = mapper.spans(boxes)
-                    if not spans:
-                        continue
-                    paragraph_sentences.append(
-                        Entity(
-                            spans=spans,
-                            boxes=boxes,
-                            metadata=Metadata(
-                                **paragraph_metadata, sentence_reading_order=len(paragraph_sentences)
-                            ),
-                        )
-                    )
-                if not paragraph_sentences:
-                    continue
-
-                paragraphs.append(
-                    Entity(
-                        spans=merge_spans(span for s in paragraph_sentences for span in s.spans),
-                        boxes=[box for s in paragraph_sentences for box in s.boxes],
-                        metadata=Metadata(**paragraph_metadata),
-                    )
-                )
-                sentences.extend(paragraph_sentences)
-                paragraph_order += 1
-
-        doc.annotate_layer(name=ParagraphsFieldName, entities=paragraphs)
-        doc.annotate_layer(name=SectionsFieldName, entities=headings)
-        doc.annotate_layer(name=SentencesFieldName, entities=sentences)
-        return doc
+        return _TeiAnnotator(ET.fromstring(xml), doc).annotate()

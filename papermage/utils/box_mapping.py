@@ -31,6 +31,56 @@ def merge_spans(spans: Iterable[Span]) -> List[Span]:
     return list(cluster_and_merge_neighbor_spans(sorted(spans, key=lambda s: s.start)).merged)
 
 
+def block_boxes(boxes: Iterable[Box], max_gap: float = 1.5, max_word_gap: float = 1.0) -> List[Box]:
+    """Group line boxes into blocks and return one enclosing box per block.
+
+    Two boxes on the same page belong to the same block when either
+
+    * they overlap horizontally and the vertical gap between them is at most ``max_gap`` line
+      heights (consecutive lines of a column), or
+    * they share a line and the horizontal gap between them is at most ``max_word_gap`` line
+      heights (two sentences side by side; a column gutter is wider).
+
+    Blocks grow transitively. So a paragraph's lines become one box, while a paragraph that
+    continues into the next column or onto the next page gets one box per part, rather than one
+    box stretched across the gap and over whatever lies in it.
+
+    Blocks come back in the order of their first box in ``boxes`` (e.g. reading order).
+    """
+    # (index of first box, enclosing box, line height); the line height is the smallest member's,
+    # so a grown block doesn't widen its own joining tolerance
+    Block = Tuple[int, Box, float]
+
+    def joins(a: Block, b: Block) -> bool:
+        box_a, box_b = a[1], b[1]
+        if box_a.page != box_b.page:
+            return False
+        line_height = min(a[2], b[2])
+        h_gap = max(box_a.l, box_b.l) - min(box_a.l + box_a.w, box_b.l + box_b.w)  # < 0: overlap
+        v_gap = max(box_a.t, box_b.t) - min(box_a.t + box_a.h, box_b.t + box_b.h)
+        if h_gap < 0:
+            return v_gap <= max_gap * line_height
+        same_line = v_gap < -0.5 * line_height
+        return same_line and h_gap <= max_word_gap * line_height
+
+    def merge(a: Block, b: Block) -> Block:
+        return (min(a[0], b[0]), Box.create_enclosing_box([a[1], b[1]]), min(a[2], b[2]))
+
+    blocks: List[Block] = []
+    for index, box in enumerate(boxes):
+        merged: Block = (index, box, box.h)
+        changed = True
+        while changed:  # a grown block may reach blocks it didn't before
+            changed = False
+            for block in list(blocks):
+                if joins(block, merged):
+                    merged = merge(block, merged)
+                    blocks.remove(block)
+                    changed = True
+        blocks.append(merged)
+    return [box for _, box, _ in sorted(blocks, key=lambda b: b[0])]
+
+
 class BoxTokenMapper:
     """Assigns tokens to regions with ``box_contains_center``.
 

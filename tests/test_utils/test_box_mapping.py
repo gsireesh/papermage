@@ -5,7 +5,7 @@
 import unittest
 
 from papermage.magelib import Box, Document, Entity, Span
-from papermage.utils.box_mapping import BoxTokenMapper, box_contains_center, merge_spans
+from papermage.utils.box_mapping import BoxTokenMapper, block_boxes, box_contains_center, merge_spans
 
 
 def make_doc() -> Document:
@@ -73,3 +73,50 @@ class TestMergeSpans(unittest.TestCase):
         self.assertEqual(
             merge_spans([Span(6, 8), Span(0, 2), Span(3, 5), Span(20, 22)]), [Span(0, 8), Span(20, 22)]
         )
+
+
+class TestBlockBoxes(unittest.TestCase):
+    # relative units; lines 0.012 tall with 0.004 leading, columns at 0.08-0.48 and 0.52-0.92
+    @staticmethod
+    def line(top: float, left: float = 0.08, w: float = 0.40, page: int = 0) -> Box:
+        return Box(left, top, w, 0.012, page=page)
+
+    def test_lines_of_a_column_become_one_box(self):
+        boxes = [self.line(0.50), self.line(0.516, w=0.38), self.line(0.532, w=0.20)]
+        (block,) = block_boxes(boxes)
+        self.assertAlmostEqual(block.t, 0.50)
+        self.assertAlmostEqual(block.t + block.h, 0.544)
+        self.assertAlmostEqual(block.w, 0.40)
+
+    def test_sentences_side_by_side_on_a_line_join(self):
+        boxes = [Box(0.08, 0.5, 0.15, 0.012, page=0), Box(0.236, 0.5, 0.244, 0.012, page=0)]
+        self.assertEqual(len(block_boxes(boxes)), 1)
+
+    def test_column_continuation_gives_two_boxes_in_order(self):
+        boxes = [self.line(0.90), self.line(0.916), self.line(0.08, left=0.52), self.line(0.096, left=0.52)]
+        left, right = block_boxes(boxes)
+        self.assertAlmostEqual(left.l, 0.08)
+        self.assertAlmostEqual(right.l, 0.52)
+
+    def test_same_line_across_the_gutter_stays_apart(self):
+        boxes = [self.line(0.5), self.line(0.5, left=0.52)]
+        self.assertEqual(len(block_boxes(boxes)), 2)
+
+    def test_page_break_gives_two_boxes(self):
+        boxes = [self.line(0.95), self.line(0.05, page=1)]
+        self.assertEqual([b.page for b in block_boxes(boxes)], [0, 1])
+
+    def test_large_vertical_gap_splits(self):
+        # a figure between two parts of a paragraph in one column
+        boxes = [self.line(0.30), self.line(0.70)]
+        self.assertEqual(len(block_boxes(boxes)), 2)
+
+    def test_box_bridging_two_blocks_merges_them(self):
+        boxes = [self.line(0.50), self.line(0.532), self.line(0.516)]
+        self.assertEqual(len(block_boxes(boxes)), 1)
+
+    def test_grown_blocks_do_not_bridge_the_gutter(self):
+        # two full columns of lines side by side: tall blocks must not join across the gutter
+        left = [self.line(0.80 + 0.016 * i) for i in range(6)]
+        right = [self.line(0.80 + 0.016 * i, left=0.50) for i in range(6)]
+        self.assertEqual(len(block_boxes(left + right)), 2)
